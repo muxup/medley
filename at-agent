@@ -126,10 +126,10 @@ def read_edited_file_queue() -> set[str]:
         return set()
 
 
-# Return the paths of the queued files within the current directory tree.
-def queued_paths(queued: set[str]) -> list[Path]:
+# Return the paths of the queued files within the tree under root.
+def queued_paths(queued: set[str], root: Path) -> list[Path]:
     paths = []
-    for directory, _, names in Path.cwd().walk():
+    for directory, _, names in root.walk():
         try:
             dir_inode = directory.stat().st_ino
         except OSError:
@@ -167,11 +167,11 @@ def remove_from_queue(paths: list[Path]) -> None:
             print(f"warning: could not update edited file queue: {e}", file=sys.stderr)
 
 
-# Find candidate files by scanning the current tree with ripgrep.
-def rg_paths() -> list[Path]:
+# Find candidate files by scanning the tree under root with ripgrep.
+def rg_paths(root: Path) -> list[Path]:
     try:
         result = subprocess.run(
-            ["rg", "-l", RG_PATTERN, "."], text=True, capture_output=True
+            ["rg", "-l", RG_PATTERN, str(root)], text=True, capture_output=True
         )
     except OSError as e:
         print(f"warning: could not run rg: {e}", file=sys.stderr)
@@ -212,35 +212,43 @@ def marker_blocks(lines: list[str]) -> Iterator[MarkerBlock]:
         yield MarkerBlock(start, i, prefix, tag, text)
 
 
-# Whether the current directory is $HOME or one of its ancestors, so a tree
-# scan would cover the whole home directory.
-def scanning_home() -> bool:
+# Whether root is $HOME or one of its ancestors, so a tree scan would cover the
+# whole home directory.
+def scanning_home(root: Path) -> bool:
     home = Path.home().resolve()
-    cwd = Path.cwd().resolve()
-    return cwd == home or cwd in home.parents
+    root = root.resolve()
+    return root == home or root in home.parents
 
 
-# Return candidate paths found by explicit args, rg, or the edited file queue.
+# Return candidate paths found by explicit args, or by rg or the edited file
+# queue. These search the current directory's tree, or that of a single
+# directory argument, e.g. `at-agent -c ~/src/project`.
 def discover_paths(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> list[Path]:
-    mode = args.discover or ("args" if args.files else "queue")
+    root = Path(".")
+    files = args.files
+    if len(files) == 1 and Path(files[0]).is_dir():
+        if args.write_agent_reply:
+            parser.error("--write-agent-reply requires file arguments, not a directory")
+        root, files = Path(files[0]), []
+    mode = args.discover or ("args" if files else "queue")
     if mode == "args":
-        if not args.files:
+        if not files:
             parser.error("--discover=args requires file arguments")
-        return [Path(p) for p in args.files]
-    if args.files:
-        parser.error(f"--discover={mode} does not accept file arguments")
-    if mode == "rg" and scanning_home():
+        return [Path(p) for p in files]
+    if files:
+        parser.error(f"--discover={mode} accepts only a single directory argument")
+    if mode == "rg" and scanning_home(root):
         parser.error("refusing to scan the home directory tree with rg")
-    if mode == "queue" and scanning_home() and not (args.dry_run or args.chat):
+    if mode == "queue" and scanning_home(root) and not (args.dry_run or args.chat):
         parser.error(
             "refusing to edit queued files under the home directory tree. Use --dry-run"
         )
     if mode == "rg":
-        return rg_paths()
+        return rg_paths(root)
     if mode == "queue":
-        return queued_paths(read_edited_file_queue())
+        return queued_paths(read_edited_file_queue(), root)
     parser.error(f"unknown discovery mode: {mode}")
 
 
@@ -516,7 +524,11 @@ def main() -> None:
         action="store_true",
         help="remove all @agent and @human remarks, ending their conversations",
     )
-    parser.add_argument("files", nargs="*")
+    parser.add_argument(
+        "files",
+        nargs="*",
+        help="files to process, or one directory to search instead of the current one",
+    )
     args = parser.parse_args()
     if args.write_agent_reply and not args.files:
         parser.error("--write-agent-reply requires file arguments")
